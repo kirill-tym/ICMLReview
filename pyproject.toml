@@ -1,7 +1,19 @@
 [project]
-name = "icmcreview"
+name = "game24-sft-rl"
 version = "0.1.0"
+description = "SFT and GRPO on Game 24 with two sets of arithmetic rules"
 requires-python = ">=3.11"
 dependencies = [
-    "torch>=2.13.0",
+    "datasets==5.0.1",
+    "torch==2.13.0",
+    "tqdm>=4.67",
+    "transformers==5.14.1",
+    "trl==1.9.2",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 104
+extend-exclude = ["archive"]

@@ -1,8 +1,13 @@
-import json
+"""Генерация решаемых задач Game 24 и эталонных ответов."""
+
+import argparse
 import itertools
-from fractions import Fraction
+import json
 import random
-import re
+from fractions import Fraction
+from pathlib import Path
+
+from .paths import DATA
 
 SYSTEM_PROMPT = """You are an expert arithmetic solver. Your task is to reach the number 24 using the exact 4 values assigned to the given cards. You can use +, -, *, /, and parentheses. Each value must be used exactly once.
 
@@ -17,6 +22,7 @@ Step by step reasoning about arithmetic combinations...
 
 def solve_24(numbers):
     """Ищет хотя бы одно решение для 4 чисел и возвращает кортеж (шаги, формула)."""
+
     def helper(state):
         if len(state) == 1:
             val, expr, steps = state[0]
@@ -34,12 +40,12 @@ def solve_24(numbers):
                 next_state_base = [state[k] for k in range(len(state)) if k != i and k != j]
 
                 ops = [
-                    ('+', val1 + val2, f"{val1} + {val2} = {val1 + val2}"),
-                    ('-', val1 - val2, f"{val1} - {val2} = {val1 - val2}"),
-                    ('*', val1 * val2, f"{val1} * {val2} = {val1 * val2}")
+                    ("+", val1 + val2, f"{val1} + {val2} = {val1 + val2}"),
+                    ("-", val1 - val2, f"{val1} - {val2} = {val1 - val2}"),
+                    ("*", val1 * val2, f"{val1} * {val2} = {val1 * val2}"),
                 ]
                 if val2 != 0:
-                    ops.append(('/', val1 / val2, f"{val1} / {val2} = {val1 / val2}"))
+                    ops.append(("/", val1 / val2, f"{val1} / {val2} = {val1 / val2}"))
 
                 for op, new_val, step_str in ops:
                     new_expr = f"({expr1} {op} {expr2})"
@@ -53,168 +59,105 @@ def solve_24(numbers):
     return helper(initial_state)
 
 
-def multiply_dataset(base_data, target_count=10000):
-    """Аугментирует датасет за счет перестановок карт в промпте с сохранением правил."""
-    augmented_data = []
-    seen_prompts = set()
+def make_example(cards, numbers, rules, solution):
+    steps, expression = solution
+    reasoning = "\n".join([*steps, "Result is 24."])
+    return {
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": f"Make 24 using these cards: {', '.join(cards)}. {rules}"},
+            {
+                "role": "assistant",
+                "content": f"<think>\n{reasoning}\n</think>\n<answer>\n{expression}\n</answer>",
+            },
+        ],
+        "target_numbers": numbers,
+        "cards": cards,
+    }
 
-    for item in base_data:
-        cards_str = ", ".join(item["cards"])
-        seen_prompts.add(cards_str)
-        augmented_data.append(item)
 
+def multiply_dataset(base_data, target_count=10_000):
+    """Меняет порядок карт в условии, сохраняя эталонное решение."""
+    augmented = list(base_data)
+    seen = {tuple(row["cards"]) for row in base_data}
     attempts = 0
-    max_attempts = target_count * 10
-
-    while len(augmented_data) < target_count and attempts < max_attempts:
-        for item in base_data:
-            attempts += 1
-            if len(augmented_data) >= target_count:
+    while base_data and len(augmented) < target_count and attempts < target_count * 10:
+        for row in base_data:
+            if len(augmented) >= target_count:
                 break
-
-            cards = item["cards"].copy()
+            attempts += 1
+            cards = row["cards"].copy()
             random.shuffle(cards)
-            cards_str = ", ".join(cards)
-
-            if cards_str not in seen_prompts:
-                seen_prompts.add(cards_str)
-
-                # Извлекаем динамические правила из оригинального сообщения
-                orig_user_msg = item["messages"][1]["content"]
-                rules_match = re.search(r"(Rules: .*)", orig_user_msg)
-                rules_str = rules_match.group(1) if rules_match else "Rules: J = 10, Q = 10, K = 10."
-
-                new_item = {
-                    "messages": [
-                        item["messages"][0], # System Prompt
-                        {"role": "user",
-                         "content": f"Make 24 using these cards: {cards_str}. {rules_str}"},
-                        item["messages"][2] # Assistant Answer
-                    ],
-                    "target_numbers": item["target_numbers"],
-                    "cards": cards
+            if tuple(cards) in seen:
+                continue
+            seen.add(tuple(cards))
+            system, user, answer = row["messages"]
+            prompt = user["content"].replace(", ".join(row["cards"]), ", ".join(cards))
+            augmented.append(
+                {
+                    **row,
+                    "messages": [system, {"role": "user", "content": prompt}, answer],
+                    "cards": cards,
                 }
-                augmented_data.append(new_item)
+            )
+    return augmented
 
-    return augmented_data
 
-
-def generate_dataset():
-    faces = {1: '1', 2: '2', 3: '3', 4: '4', 5: '5', 6: '6', 7: '7', 8: '8',
-             9: '9', 10: '10', 11: 'J', 12: 'Q', 13: 'K'}
-
-    all_id_data = []
-    all_ood_data = []
-
+def generate_dataset(output_dir=DATA):
+    faces = {11: "J", 12: "Q", 13: "K"}
+    all_id_data, all_ood_data = [], []
     random.seed(42)
 
-    all_combos = list(itertools.combinations_with_replacement(range(1, 14), 4))
+    for combo in itertools.combinations_with_replacement(range(1, 14), 4):
+        values = list(combo)
+        random.shuffle(values)
+        cards = [faces.get(value, str(value)) for value in values]
 
-    for combo in all_combos:
-        combo_list = list(combo)
-        random.shuffle(combo_list)
-        card_names = [faces[c] for c in combo_list]
-        cards_str = ", ".join(card_names)
+        id_values = [min(value, 10) for value in values]
+        if solution := solve_24(id_values):
+            all_id_data.append(
+                make_example(cards, id_values, "Rules: J = 10, Q = 10, K = 10.", solution)
+            )
 
-        # 1. IN-DISTRIBUTION (ID): J = 10, Q = 10, K = 10
-        id_numbers = [10 if c > 10 else c for c in combo_list]
-        id_solution = solve_24(id_numbers)
+        if any(value in faces for value in values) and (solution := solve_24(values)):
+            all_ood_data.append(make_example(cards, values, "Rules: J = 11, Q = 12, K = 13.", solution))
 
-        if id_solution:
-            steps, expr = id_solution
-            think_text = "\n".join(steps) + f"\nResult is 24."
-            answer_text = expr.replace('Fraction(', '').replace(', 1)', '')
-
-            all_id_data.append({
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user",
-                     "content": f"Make 24 using these cards: {cards_str}. Rules: J = 10, Q = 10, K = 10."},
-                    {"role": "assistant",
-                     "content": f"<think>\n{think_text}\n</think>\n<answer>\n{answer_text}\n</answer>"}
-                ],
-                "target_numbers": id_numbers,
-                "cards": card_names
-            })
-
-        # 2. OUT-OF-DISTRIBUTION (OOD): J = 11, Q = 12, K = 13
-        ood_numbers = combo_list.copy()
-        ood_solution = solve_24(ood_numbers)
-
-        if ood_solution and any(c > 10 for c in combo_list):
-            steps, expr = ood_solution
-            think_text = "\n".join(steps) + f"\nResult is 24."
-            answer_text = expr.replace('Fraction(', '').replace(', 1)', '')
-
-            all_ood_data.append({
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user",
-                     "content": f"Make 24 using these cards: {cards_str}. Rules: J = 11, Q = 12, K = 13."},
-                    {"role": "assistant",
-                     "content": f"<think>\n{think_text}\n</think>\n<answer>\n{answer_text}\n</answer>"}
-                ],
-                "target_numbers": ood_numbers,
-                "cards": card_names
-            })
-
-    # Перемешиваем выборки
+    # Разделяем задачи до перестановок, чтобы варианты одного условия не попали в тест.
     random.shuffle(all_id_data)
     random.shuffle(all_ood_data)
 
-    # 1. Делим ID на Train (80%) и Test ID (20%)
     split_id_idx = int(len(all_id_data) * 0.8)
     train_id = all_id_data[:split_id_idx]
     test_id = all_id_data[split_id_idx:]
 
-    print(f"Длина id даты: {len(all_id_data)}")
-    print("-" * 65)
-
-    # 2. Делим OOD: Оставляем ровно 250 примеров на Test OOD, остальное в Train OOD
     target_test_ood = 250
     split_ood_idx = max(0, len(all_ood_data) - target_test_ood)
     train_ood = all_ood_data[:split_ood_idx]
     test_ood = all_ood_data[split_ood_idx:]
 
-    print(f"Длина ood даты: {len(all_ood_data)}\n")
-
-    print("Аугментация датасетов до 10k каждый...")
+    # Число уникальных перестановок может быть меньше заданного лимита.
     train_id_sft = multiply_dataset(train_id, target_count=10000)
     train_ood_sft = multiply_dataset(train_ood, target_count=10000)
 
-    # Собираем мощный 50/50 датасет на 20 000 примеров
     train_mixed_sft = train_id_sft + train_ood_sft
     random.shuffle(train_mixed_sft)
 
-    # Сохраняем файлики
-    with open("data/train_id.jsonl", "w") as f:
-        for item in train_id:
-            f.write(json.dumps(item) + "\n")
-
-    with open("data/train_id_sft.jsonl", "w") as f:
-        for item in train_id_sft:
-            f.write(json.dumps(item) + "\n")
-
-    with open("data/train_mixed_sft.jsonl", "w") as f:
-        for item in train_mixed_sft:
-            f.write(json.dumps(item) + "\n")
-
-    with open("data/test_id.jsonl", "w") as f:
-        for item in test_id:
-            f.write(json.dumps(item) + "\n")
-
-    # В test_ood сохраняем промпты без ответа ассистента для чистой оценки
-    # Сохраняем test_ood в полном формате (test_base.py сам отрежет ассистента для промпта)
-    with open("data/test_ood.jsonl", "w") as f:
-        for item in test_ood:
-            f.write(json.dumps(item) + "\n")
-
-    print(f"\nГотово! Результаты генерации:")
-    print(f" - Train ID (для чистого RL): {len(train_id)} примеров (train_id.jsonl)")
-    print(f" - Train Mixed SFT (10k ID + 10k OOD): {len(train_mixed_sft)} примеров (train_mixed_sft.jsonl) <-- ОБУЧАЕМ TEACHER НА НЕМ!")
-    print(f" - Test ID: {len(test_id)} примеров (test_id.jsonl)")
-    print(f" - Test OOD: {len(test_ood)} примеров (test_ood.jsonl)")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for name, rows in (
+        ("train_id", train_id),
+        ("train_id_sft", train_id_sft),
+        ("train_mixed_sft", train_mixed_sft),
+        ("test_id", test_id),
+        ("test_ood", test_ood),
+    ):
+        path = output_dir / f"{name}.jsonl"
+        with path.open("w", encoding="utf-8") as f:
+            for row in rows:
+                f.write(json.dumps(row) + "\n")
+        print(f"{path.name:<23} {len(rows):>5}")
 
 
 if __name__ == "__main__":
-    generate_dataset()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, default=DATA, help="Каталог для пяти файлов JSONL")
+    generate_dataset(parser.parse_args().output_dir)
